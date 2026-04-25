@@ -1,0 +1,32 @@
+# ── Node ──────────────────────────────────────────────────────────────────────
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# ── Next.js build output ──────────────────────────────────────────────────────
+.next/
+out/
+
+# ── Secrets — NEXT_PUBLIC_* vars are passed as build args, not files ──────────
+.env
+.env.*
+!.env.example
+
+# ── Editor / IDE ──────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── Version control ───────────────────────────────────────────────────────────
+.git/
+.gitignore
+.gitattributes
+
+# ── Docker build files ────────────────────────────────────────────────────────
+Dockerfile
+.dockerignore
+
+# ── Docs ──────────────────────────────────────────────────────────────────────
+README.md
