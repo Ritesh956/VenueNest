@@ -1,6 +1,6 @@
 # VenueNest — Venue Booking System
 
-Full-stack venue booking platform for MIT Manipal Student Council. Django REST Framework backend with session-based auth and multi-stage approval workflows. Next.js frontend with role-based access control.
+Full-stack venue booking platform for MIT Manipal. Django REST Framework backend with session-based auth and multi-stage approval workflows. Next.js frontend with role-based access control.
 
 ---
 
