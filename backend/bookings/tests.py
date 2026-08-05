@@ -3,6 +3,14 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import datetime
+import json
+import threading
+import unittest
+from importlib import import_module
+
+from django.conf import settings
+from django.db import connection, connections
+from django.test import Client, TransactionTestCase
 
 from tests_common import (
     SWVistaTestCase,
@@ -2099,3 +2107,138 @@ class AnalyticsTests(BookingTestBase):
         self.login_as(self.sw)
         res = self.api_get(self.URL, {"start_date": "2026-06-01", "end_date": "2026-07-31"})
         self.assertEqual(res.json()["equipment_revision_count"], 1)
+
+
+# ── Concurrency / race-condition tests ────────────────────────────────────────
+
+@unittest.skipUnless(
+    connection.features.has_select_for_update,
+    "select_for_update() compiles to a no-op on this backend (SQLite), so the "
+    "serialisation under test does not exist here. Run against PostgreSQL.",
+)
+class ConcurrentBookingTests(TransactionTestCase):
+    """
+    Verifies that CreateBookingView serialises competing submissions for the
+    same venue and slot, so a slot cannot be double-booked.
+
+    Uses TransactionTestCase rather than TestCase: each worker thread gets its
+    own database connection and the writes must really COMMIT. TestCase wraps
+    the whole test in a single transaction that is rolled back, so threads
+    would never observe each other's inserts and the race could not be
+    reproduced.
+
+    Guards the row lock added in CreateBookingView. With the
+    select_for_update() removed, these tests fail — several threads pass the
+    overlap check before any of them commits, and multiple bookings land on the
+    same slot.
+    """
+
+    N_CONCURRENT = 50
+
+    def setUp(self):
+        self.venue = make_venue("Contended Auditorium", capacity=500, is_outdoor=True)
+        self.club = make_club("Race Club")
+        # One user per thread: distinct sessions, mirroring separate student
+        # organisations submitting for the same slot at the same instant.
+        self.users = [
+            make_club_member(f"racer_{i}", club=self.club)
+            for i in range(self.N_CONCURRENT)
+        ]
+
+    def _session_client(self, user):
+        """Build a Client with a pre-saved session for `user`."""
+        engine = import_module(settings.SESSION_ENGINE)
+        session = engine.SessionStore()
+        session["user_id"] = user.pk
+        session["username"] = user.username
+        session["role"] = user.role_name
+        session["permissions"] = user.get_permissions_list()
+        session.save()
+
+        client = Client()
+        client.cookies[settings.SESSION_COOKIE_NAME] = session.session_key
+        return client
+
+    def _payload(self):
+        target = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
+        return {
+            "venue": self.venue.pk,
+            "event_type": VenueBooking.EVENT_PRACTICE,
+            "purpose": "Contended slot",
+            "date": target,
+            "end_date": target,
+            "start_time": "10:00:00",
+            "end_time": "12:00:00",
+            "attendees": 20,
+        }
+
+    def _fire_concurrently(self):
+        """
+        Fire N_CONCURRENT POSTs at the same slot as simultaneously as possible.
+        Returns the list of resulting status codes.
+        """
+        payload = json.dumps(self._payload())
+        # Sessions are created up front so the barrier releases into the POST
+        # itself, not into session setup.
+        clients = [self._session_client(u) for u in self.users]
+
+        barrier = threading.Barrier(self.N_CONCURRENT)
+        results = []
+        results_lock = threading.Lock()
+
+        def worker(client):
+            try:
+                barrier.wait()
+                res = client.post(
+                    "/api/v1/booking/create/",
+                    data=payload,
+                    content_type="application/json",
+                )
+                with results_lock:
+                    results.append(res.status_code)
+            finally:
+                # Each thread opened its own connection; leaking them across
+                # threads breaks TransactionTestCase teardown.
+                connections.close_all()
+
+        threads = [threading.Thread(target=worker, args=(c,)) for c in clients]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+
+        self.assertEqual(
+            len(results), self.N_CONCURRENT,
+            "some worker threads did not report a result (deadlock or timeout)",
+        )
+        return results
+
+    def test_exclusive_venue_admits_exactly_one_booking(self):
+        results = self._fire_concurrently()
+
+        created = [s for s in results if s == 201]
+        rejected = [s for s in results if s == 400]
+
+        self.assertEqual(
+            len(created), 1,
+            f"expected exactly 1 winner out of {self.N_CONCURRENT}, got {len(created)}",
+        )
+        self.assertEqual(len(rejected), self.N_CONCURRENT - 1)
+        self.assertEqual(
+            VenueBooking.objects.filter(venue=self.venue).count(), 1,
+            "slot was double-booked",
+        )
+
+    def test_threshold_venue_admits_exactly_max_concurrent(self):
+        self.venue.allow_multiple_bookings = True
+        self.venue.max_concurrent_bookings = 3
+        self.venue.save(update_fields=["allow_multiple_bookings", "max_concurrent_bookings"])
+
+        results = self._fire_concurrently()
+
+        created = [s for s in results if s == 201]
+        self.assertEqual(
+            len(created), 3,
+            f"threshold venue admitted {len(created)} bookings, expected exactly 3",
+        )
+        self.assertEqual(VenueBooking.objects.filter(venue=self.venue).count(), 3)

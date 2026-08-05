@@ -289,37 +289,51 @@ class CreateBookingView(APIView):
                 status=400,
             )
 
-        # -- Time clash check --
-        if venue.max_concurrent_bookings is not None:
-            # Threshold mode: allow up to N concurrent bookings
-            overlapping_count = _has_time_overlap(
-                None, venue,
-                booking_date, booking_end_date,
-                data["start_time"], data["end_time"],
-            ).count()
-            if overlapping_count >= venue.max_concurrent_bookings:
-                return Response(
-                    {"error": f"Venue is fully booked for this slot (max {venue.max_concurrent_bookings} concurrent bookings allowed)."},
-                    status=400,
-                )
-        elif not venue.allow_multiple_bookings:
-            # Exclusive mode: no overlapping bookings permitted
-            conflicts = _has_time_overlap(
-                None, venue,
-                booking_date, booking_end_date,
-                data["start_time"], data["end_time"],
-            )
-            if conflicts.exists():
-                return Response(
-                    {"error": "Time conflict: the venue is already booked for this time slot."},
-                    status=400,
-                )
-        # else: allow_multiple_bookings=True with no threshold → unlimited, skip check
-
         priority = _get_priority(requester_type)
-        workflow = get_workflow(requester_type, is_outdoor=venue.is_outdoor)
 
         with transaction.atomic():
+            # Lock the venue row for the rest of this transaction. Competing
+            # submissions for the same venue block here until the lock holder
+            # commits, so the clash check below always sees every booking that
+            # has already been committed.
+            #
+            # This must wrap the check *and* the insert: on its own the
+            # check-then-create sequence is racy — two concurrent requests can
+            # both pass the overlap check and both insert, double-booking the slot.
+            #
+            # NOTE: select_for_update() is a silent no-op on SQLite
+            # (has_select_for_update = False). Real serialisation requires the
+            # PostgreSQL backend — see ConcurrentBookingTests.
+            venue = Venue.objects.select_for_update().get(pk=venue.pk)
+            workflow = get_workflow(requester_type, is_outdoor=venue.is_outdoor)
+
+            # -- Time clash check (must stay inside the lock) --
+            if venue.max_concurrent_bookings is not None:
+                # Threshold mode: allow up to N concurrent bookings
+                overlapping_count = _has_time_overlap(
+                    None, venue,
+                    booking_date, booking_end_date,
+                    data["start_time"], data["end_time"],
+                ).count()
+                if overlapping_count >= venue.max_concurrent_bookings:
+                    return Response(
+                        {"error": f"Venue is fully booked for this slot (max {venue.max_concurrent_bookings} concurrent bookings allowed)."},
+                        status=400,
+                    )
+            elif not venue.allow_multiple_bookings:
+                # Exclusive mode: no overlapping bookings permitted
+                conflicts = _has_time_overlap(
+                    None, venue,
+                    booking_date, booking_end_date,
+                    data["start_time"], data["end_time"],
+                )
+                if conflicts.exists():
+                    return Response(
+                        {"error": "Time conflict: the venue is already booked for this time slot."},
+                        status=400,
+                    )
+            # else: allow_multiple_bookings=True with no threshold → unlimited, skip check
+
             equipment = {
                 "banners_required": data.get("banners_required", 0),
                 "posters_required": data.get("posters_required", 0),
